@@ -468,7 +468,6 @@ void stringify_root_impl_name(struct root_impl impl, char *restrict output) {
     }
     case KernelSU: {
       if (impl.variant == KOfficial) strcpy(output, "KernelSU");
-      else strcpy(output, "KernelSU Next");
 
       break;
     }

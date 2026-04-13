@@ -4,9 +4,7 @@
 #include "common.h"
 
 enum kernelsu_variants {
-  KOfficial,
-  KNext,
-  KNOVARIANT,
+  KOfficial
 };
 
 void ksu_get_existence(struct root_impl_state *state);
