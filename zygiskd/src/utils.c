@@ -454,34 +454,8 @@ int non_blocking_execv(const char *restrict file, char *const argv[]) {
   return -1;
 }
 
-void stringify_root_impl_name(struct root_impl impl, char *restrict output) {
-  switch (impl.impl) {
-    case None: {
-      strcpy(output, "None");
-
-      break;
-    }
-    case Multiple: {
-      strcpy(output, "Multiple");
-
-      break;
-    }
-    case KernelSU: {
-      if (impl.variant == KOfficial) strcpy(output, "KernelSU");
-
-      break;
-    }
-    case APatch: {
-      strcpy(output, "APatch");
-
-      break;
-    }
-    case Magisk: {
-      strcpy(output, "Magisk");
-
-      break;
-    }
-  }
+void stringify_root_impl_name(char *restrict output) {
+	strcpy(output, "KernelSU");
 }
 
 struct mountinfo {
@@ -667,7 +641,7 @@ bool parse_mountinfo(const char *restrict pid, struct mountinfos *restrict mount
   return true;
 }
 
-bool umount_root(struct root_impl impl) {
+bool umount_root(void) {
   /* INFO: We are already in the target pid mount namespace, so actually,
              when we use self here, we meant its pid.
   */
@@ -678,9 +652,7 @@ bool umount_root(struct root_impl impl) {
     return false;
   }
 
-  const char *source_name = "magisk";
-  if (impl.impl == KernelSU) source_name = "KSU";
-  else if (impl.impl == APatch) source_name = "APatch";
+  const char *source_name = "KSU";
 
   LOGI("[%s] Unmounting root", source_name);
 
@@ -691,7 +663,7 @@ bool umount_root(struct root_impl impl) {
     struct mountinfo mount = mounts.mounts[i];
 
     bool should_unmount = false;
-    if (strcmp(mount.source, source_name) == 0 || (impl.impl == Magisk && strcmp(mount.source, "worker") == 0)) should_unmount = true;
+    if (strcmp(mount.source, source_name) == 0) should_unmount = true;
     if (strncmp(mount.target, "/data/adb/modules", strlen("/data/adb/modules")) == 0) should_unmount = true;
     if (strncmp(mount.root, "/adb/modules/", strlen("/adb/modules/")) == 0) should_unmount = true;
 
@@ -732,7 +704,7 @@ bool umount_root(struct root_impl impl) {
   return true;
 }
 
-int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl impl) {
+int save_mns_fd(int pid, enum MountNamespaceState mns_state) {
   static int clean_namespace_fd = -1;
   static int mounted_namespace_fd = -1;
 
@@ -774,7 +746,7 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
     if (mns_state == Clean) {
       unshare(CLONE_NEWNS);
 
-      if (!umount_root(impl)) {
+      if (!umount_root()) {
         LOGE("Failed to umount root");
 
         if (write_uint8_t(socket_child, 0) == -1)
