@@ -1,265 +1,99 @@
-#include <stdio.h>
-#include <stdlib.h>
 #include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
-#include <linux/un.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include "logging.h"
 #include "misc.h"
-#include "socket_utils.h"
+#include "nozygisk_uapi.h"
 
 #include "daemon.h"
 
-#define SOCKET_FILE_NAME LP_SELECT("cp32", "cp64") ".sock"
-
-static int rezygiskd_connect(uint8_t retry) {
-  struct sockaddr_un addr = {
-    .sun_family = AF_UNIX,
-    .sun_path = { 0 }
-  };
-  /*
-    INFO: Application must assume that sun_path can hold _POSIX_PATH_MAX characters.
-
-    Sources:
-     - https://pubs.opengroup.org/onlinepubs/009696699/basedefs/sys/un.h.html
-  */
-  strcpy(addr.sun_path, TMP_PATH "/" SOCKET_FILE_NAME);
-
-  retry++;
-  while (--retry) {
-    int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd == -1) {
-      PLOGE("socket");
-
-      return -1;
-    }
-
-    int ret = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (ret == -1) {
-      PLOGE("connect (retry: %d)", retry);
-
-      close(fd);
-
-      if (retry == 1) return -1;
-
-      sleep(1);
-
-      /* INFO: Try again with a new socket; fd is closed here. */
-      continue;
-    }
-
-    return fd;
-  }
-
-  return -1;
+static inline long nz_prctl(unsigned long cmd, unsigned long arg3,
+                          unsigned long arg4, unsigned long arg5) {
+  return prctl(NOZYGISK_PRCTL_OPTION, cmd, arg3, arg4, arg5);
 }
 
-/* TODO: We should unify all of those */
-#define safe_write(fn, name, ret_type)             \
-  if (fn == -1) {                                  \
-    LOGE("Failed to write " name " to ReZygiskd"); \
-                                                   \
-    close(fd);                                     \
-                                                   \
-    ret_type;                                      \
+bool rezygiskd_zygote_injected(void) {
+  if (nz_prctl(NOZYGISK_CMD_ZYGOTE_INJECTED, 0, 0, 0) != 0) {
+    PLOGE("prctl(NOZYGISK_CMD_ZYGOTE_INJECTED)");
+    return false;
   }
-
-#define safe_read(fn, name, ret_type)               \
-  if (fn == -1) {                                   \
-    LOGE("Failed to read " name " from ReZygiskd"); \
-                                                    \
-    close(fd);                                      \
-                                                    \
-    ret_type;                                       \
-  }
-
-bool rezygiskd_zygote_injected() {
-  int fd = rezygiskd_connect(5);
-  if (fd == -1) return false;
-
-  safe_write(write_uint8_t(fd, (uint8_t)ZygoteInjected), "ZygoteInjected action", return false);
-
-  close(fd);
 
   return true;
 }
 
 uint32_t rezygiskd_get_process_flags(uid_t uid) {
-  int fd = rezygiskd_connect(1);
-  if (fd == -1) return 0;
-
-  safe_write(write_uint8_t(fd, (uint8_t)GetProcessFlags), "GetProcessFlags action", return 0);
-  safe_write(write_uint32_t(fd, (uint32_t)uid), "uid", return 0);
-
-  uint32_t res = 0;
-  safe_read(read_uint32_t(fd, &res), "process flags", return 0);
-
-  close(fd);
-
-  return res;
-}
-
-void rezygiskd_get_info(struct rezygisk_info *info) {
-  int fd = rezygiskd_connect(1);
-  if (fd == -1) {
-    info->running = false;
-
-    return;
-  }
-
-  info->running = true;
-
-  safe_write(write_uint8_t(fd, (uint8_t)GetInfo), "GetInfo action", return);
-
   uint32_t flags = 0;
-  safe_read(read_uint32_t(fd, &flags), "info flags", return);
-
-  safe_read(read_uint32_t(fd, (uint32_t *)&info->pid), "pid", return);
-
-  safe_read(read_size_t(fd, &info->modules.modules_count), "modules count", return);
-  if (info->modules.modules_count == 0) {
-    info->modules.modules = NULL;
-
-    close(fd);
-
-    return;
+  if (nz_prctl(NOZYGISK_CMD_GET_PROCESS_FLAGS, (unsigned long)uid,
+               (unsigned long)&flags, 0) != 0) {
+    PLOGE("prctl(NOZYGISK_CMD_GET_PROCESS_FLAGS)");
+    return 0;
   }
 
-  info->modules.modules = (char **)malloc(sizeof(char *) * info->modules.modules_count);
-  if (!info->modules.modules) {
-    PLOGE("allocating modules name memory");
-
-    info->modules.modules_count = 0;
-
-    close(fd);
-
-    return;
-  }
-
-  for (size_t i = 0; i < info->modules.modules_count; i++) {
-    char *module_name = read_string(fd);
-    if (module_name == NULL) {
-      PLOGE("reading module name");
-
-      goto info_cleanup;
-    }
-
-    char module_path[PATH_MAX];
-    snprintf(module_path, sizeof(module_path), "/data/adb/modules/%s/module.prop", module_name);
-
-    free(module_name);
-
-    FILE *module_prop = fopen(module_path, "r");
-    if (!module_prop) {
-      PLOGE("failed to open module prop file %s", module_path);
-
-      goto info_cleanup;
-    }
-
-    info->modules.modules[i] = NULL;
-
-    char line[1024];
-    while (fgets(line, sizeof(line), module_prop) != NULL) {
-      if (strncmp(line, "name=", strlen("name=")) != 0) continue;
-
-      size_t name_len = strlen(line + strlen("name="));
-      if (name_len == 0 || line[name_len + strlen("name=") - 1] != '\n') {
-        LOGE("Invalid module name in %s", module_path);
-
-        fclose(module_prop);
-
-        goto info_cleanup;
-      }
-
-      info->modules.modules[i] = strndup(line + strlen("name="), name_len - 1);
-      if (info->modules.modules[i] == NULL) {
-        PLOGE("allocate memory for module name from %s", module_path);
-
-        fclose(module_prop);
-
-        goto info_cleanup;
-      }
-
-      break;
-    }
-
-    if (info->modules.modules[i] == NULL) {
-      PLOGE("failed to read module name from %s", module_path);
-
-      fclose(module_prop);
-
-      goto info_cleanup;
-    }
-
-    fclose(module_prop);
-
-    continue;
-
-    info_cleanup:
-      info->modules.modules_count = i;
-      free_rezygisk_info(info);
-
-      break;
-  }
-
-  close(fd);
-}
-
-void free_rezygisk_info(struct rezygisk_info *info) {
-  for (size_t i = 0; i < info->modules.modules_count; i++) {
-    free(info->modules.modules[i]);
-  }
-
-  free(info->modules.modules);
-  info->modules.modules = NULL;
-  info->modules.modules_count = 0;
+  return flags;
 }
 
 bool rezygiskd_read_modules(struct zygisk_modules *modules) {
-  int fd = rezygiskd_connect(1);
-  if (fd == -1) return false;
+  modules->modules = NULL;
+  modules->modules_count = 0;
 
-  safe_write(write_uint8_t(fd, (uint8_t)ReadModules), "ReadModules action", return false);
-
-  size_t len = 0;
-  safe_read(read_size_t(fd, &len), "modules count", return false);
-
-  modules->modules = malloc(len * sizeof(char *));
-  if (!modules->modules) {
-    PLOGE("allocating modules name memory");
-
-    close(fd);
-
+  uint32_t total = 0;
+  if (nz_prctl(NOZYGISK_CMD_GET_MODULES_COUNT, (unsigned long)&total, 0, 0) != 0) {
+    PLOGE("prctl(NOZYGISK_CMD_GET_MODULES_COUNT)");
     return false;
   }
-  modules->modules_count = len;
 
-  for (size_t i = 0; i < len; i++) {
-    char *lib_path = read_string(fd);
-    if (!lib_path) {
-      PLOGE("reading module lib_path");
+  if (total == 0)
+    return true;
 
-      modules->modules_count = i;
+  modules->modules = calloc(total, sizeof(struct zygisk_module_desc));
+  if (!modules->modules) {
+    PLOGE("allocating modules list");
+    return false;
+  }
+
+  size_t count = 0;
+  for (uint32_t i = 0; i < total; i++) {
+    struct nozygisk_module_query q;
+    memset(&q, 0, sizeof(q));
+
+    if (nz_prctl(NOZYGISK_CMD_GET_MODULE_INFO, (unsigned long)i,
+                 (unsigned long)&q, 0) != 0) {
+      PLOGE("prctl(NOZYGISK_CMD_GET_MODULE_INFO, %u)", i);
+      continue;
+    }
+
+    if (!q.active)
+      continue;
+
+    char *name_copy = strdup(q.name);
+    if (!name_copy) {
+      PLOGE("strdup module name");
+      modules->modules_count = count;
       free_modules(modules);
-
-      close(fd);
-
       return false;
     }
 
-    modules->modules[i] = lib_path;
+    modules->modules[count].kernel_index = i;
+    modules->modules[count].name = name_copy;
+    count++;
   }
 
-  close(fd);
-
+  modules->modules_count = count;
   return true;
 }
 
 void free_modules(struct zygisk_modules *modules) {
+  if (!modules)
+    return;
+
   for (size_t i = 0; i < modules->modules_count; i++) {
-    free(modules->modules[i]);
+    free(modules->modules[i].name);
   }
 
   free(modules->modules);
@@ -267,90 +101,77 @@ void free_modules(struct zygisk_modules *modules) {
   modules->modules_count = 0;
 }
 
-int rezygiskd_connect_companion(size_t index) {
-  int fd = rezygiskd_connect(1);
-  if (fd == -1) return -1;
-
-  safe_write(write_uint8_t(fd, (uint8_t)RequestCompanionSocket), "RequestCompanionSocket action", return -1);
-  safe_write(write_size_t(fd, index), "companion index", return -1);
-
-  uint8_t res = 0;
-  safe_read(read_uint8_t(fd, &res), "companion socket result", return -1);
-
-  if (res == 1) return fd;
-  else {
-    close(fd);
-
+int rezygiskd_get_module_fd(size_t kernel_index) {
+  long fd = nz_prctl(NOZYGISK_CMD_GET_MODULE_FD, (unsigned long)kernel_index, 0, 0);
+  if (fd < 0) {
+    PLOGE("prctl(NOZYGISK_CMD_GET_MODULE_FD, %zu)", kernel_index);
     return -1;
   }
+
+  return (int)fd;
 }
 
-int rezygiskd_get_module_dir(size_t index) {
-  int fd = rezygiskd_connect(1);
-  if (fd == -1) return -1;
-
-  safe_write(write_uint8_t(fd, (uint8_t)GetModuleDir), "GetModuleDir action", return -1);
-  safe_write(write_size_t(fd, index), "module index", return -1);
-
-  int dirfd = read_fd(fd);
-
-  close(fd);
-
-  return dirfd;
-}
-
-void rezygiskd_zygote_restart() {
-  int fd = rezygiskd_connect(1);
-  if (fd == -1) return;
-
-  safe_write(write_uint8_t(fd, (uint8_t)ZygoteRestart), "ZygoteRestart action", return);
-
-  close(fd);
-}
-
-bool rezygiskd_update_mns(enum mount_namespace_state nms_state, char *buf, size_t buf_size) {
-  int fd = rezygiskd_connect(1);
-  if (fd == -1) return false;
-
-  safe_write(write_uint8_t(fd, (uint8_t)UpdateMountNamespace), "UpdateMountNamespace action", return false);
-  safe_write(write_uint32_t(fd, (uint32_t)getpid()), "pid", return false);
-  safe_write(write_uint8_t(fd, (uint8_t)nms_state), "mount namespace state", return false);
-
-  uint32_t target_pid = 0;
-  safe_read(read_uint32_t(fd, &target_pid), "target pid", return false);
-
-  uint32_t target_fd = 0;
-  safe_read(read_uint32_t(fd, &target_fd), "target fd", return false);
-
-  if (target_fd == 0) {
-    LOGE("Failed to get target fd");
-
-    close(fd);
-
-    return false;
+int rezygiskd_connect_companion(size_t kernel_index) {
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == -1) {
+    PLOGE("socketpair");
+    return -1;
   }
 
-  snprintf(buf, buf_size, "/proc/%u/fd/%u", target_pid, target_fd);
+  long ret = nz_prctl(NOZYGISK_CMD_CONNECT_COMPANION, (unsigned long)kernel_index,
+                      (unsigned long)sv[1], 0);
+  close(sv[1]);
 
-  close(fd);
+  if (ret != 0) {
+    PLOGE("prctl(NOZYGISK_CMD_CONNECT_COMPANION, %zu)", kernel_index);
+    close(sv[0]);
+    return -1;
+  }
+
+  uint8_t ack = 0;
+  ssize_t n = read(sv[0], &ack, sizeof(ack));
+  if (n != sizeof(ack) || ack != 1) {
+    LOGE("Companion did not acknowledge request for module %zu (n=%zd, ack=%u)",
+         kernel_index, n, ack);
+    close(sv[0]);
+    return -1;
+  }
+
+  return sv[0];
+}
+
+int rezygiskd_get_module_dir(size_t kernel_index) {
+  long fd = nz_prctl(NOZYGISK_CMD_GET_MODULE_DIR, (unsigned long)kernel_index, 0, 0);
+  if (fd < 0) {
+    PLOGE("prctl(NOZYGISK_CMD_GET_MODULE_DIR, %zu)", kernel_index);
+    return -1;
+  }
+
+  return (int)fd;
+}
+
+void rezygiskd_zygote_restart(void) {
+  nz_prctl(NOZYGISK_CMD_ZYGOTE_RESTART, 0, 0, 0);
+}
+
+bool rezygiskd_umount_mnt_ns(void) {
+  if (nz_prctl(NOZYGISK_CMD_UMOUNT_MNT_NS, 0, 0, 0) != 0) {
+    PLOGE("prctl(NOZYGISK_CMD_UMOUNT_MNT_NS)");
+    return false;
+  }
 
   return true;
 }
 
-bool rezygiskd_remove_module(size_t index) {
-  int fd = rezygiskd_connect(1);
-  if (fd == -1) return false;
+bool rezygiskd_remove_module(size_t kernel_index) {
+  if (nz_prctl(NOZYGISK_CMD_REMOVE_MODULE, (unsigned long)kernel_index, 0, 0) != 0) {
+    PLOGE("prctl(NOZYGISK_CMD_REMOVE_MODULE, %zu)", kernel_index);
+    return false;
+  }
 
-  safe_write(write_uint8_t(fd, (uint8_t)RemoveModule), "RemoveModule action", return false);
-  safe_write(write_size_t(fd, index), "module index", return false);
-
-  uint8_t res = 0;
-  safe_read(read_uint8_t(fd, &res), "remove module result", return false);
-
-  close(fd);
-
-  return res == 1;
+  return true;
 }
 
-#undef safe_read
-#undef safe_write
+void rezygiskd_end_specialize(void) {
+  nz_prctl(NOZYGISK_CMD_END_SPECIALIZE, 0, 0, 0);
+}

@@ -30,6 +30,8 @@
 
 void *start_addr = NULL;
 size_t block_size = 0;
+void *self_handle = NULL;
+int (*dlclose_fn)(void *, size_t) = NULL;
 
 dev_t self_dev;
 ino_t self_ino;
@@ -193,38 +195,11 @@ static void jni_hook_list_add(const char *class_name, JNINativeMethod *methods, 
   jni_hook_list_count++;
 }
 
-static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
-  char ns_path[PATH_MAX];
-  if (!rezygiskd_update_mns(mns_state, ns_path, sizeof(ns_path))) {
-    PLOGE("Failed to update mount namespace");
-
+static bool do_kernel_umount_ns(void) {
+  if (!rezygiskd_umount_mnt_ns()) {
+    LOGE("Failed to unmount mount namespace in kernel");
     return false;
   }
-
-  if (dry_run) return true;
-
-  int updated_ns = open(ns_path, O_RDONLY);
-  if (updated_ns == -1) {
-    PLOGE("Failed to open mount namespace [%s]", ns_path);
-
-    return false;
-  }
-
-  char *mns_state_str = "unknown";
-  if (mns_state == Clean) mns_state_str = "clean";
-  if (mns_state == Mounted) mns_state_str = "mounted";
-
-  LOGD("set mount namespace to [%s] fd=[%d]: %s", ns_path, updated_ns, mns_state_str);
-
-  if (setns(updated_ns, CLONE_NEWNS) == -1) {
-    PLOGE("Failed to set mount namespace [%s]", ns_path);
-
-    close(updated_ns);
-
-    return false;
-  }
-
-  close(updated_ns);
 
   return true;
 }
@@ -337,6 +312,12 @@ DCL_HOOK_FUNC(int, pthread_attr_setstacksize, void *target, size_t size) {
     zygisk_modules = NULL;
 
     plti_deinit(&plti_ctx);
+
+    if (self_handle && dlclose_fn) {
+      LOGD("unload libzygisk.so handle %p (base %p)", self_handle, start_addr);
+
+      [[clang::musttail]] return dlclose_fn(self_handle, 0);
+    }
 
     LOGD("unmap libzygisk.so loaded at %p with size %zu", start_addr, block_size);
 
@@ -522,8 +503,18 @@ static struct maps_info *get_loaded_libraries(void) {
   /* INFO: 1.: Libraries loaded by system linker */
   dl_iterate_phdr(collect_dl_libs, maps);
 
-  /* INFO: 2.: ReZygisk itself (loaded via RCSOLoader) */
-  if (start_addr && block_size > 0 && self_dev) {
+  /* INFO: 2.: Self library fallback if not already in dl_iterate_phdr */
+  bool self_found = false;
+  if (start_addr) {
+    for (size_t i = 0; i < maps->length; i++) {
+      if (maps->maps[i].start == (uintptr_t)start_addr) {
+        self_found = true;
+        break;
+      }
+    }
+  }
+
+  if (!self_found && start_addr && block_size > 0 && self_dev) {
     struct map_entry *new_maps = realloc(maps->maps, (maps->length + 1) * sizeof(struct map_entry));
     if (!new_maps) {
       LOGE("Failed to reallocate memory for maps");
@@ -542,7 +533,7 @@ static struct maps_info *get_loaded_libraries(void) {
       .inode = self_ino,
       .perms = PROT_READ,
       .is_private = true,
-      .path = strdup("/data/adb/modules/rezygisk/lib" LP_SELECT("", "64") "/libzygisk.so")
+      .path = strdup("libzygisk.so")
     };
     if (!maps->maps[maps->length - 1].path) {
       LOGE("Failed to duplicate path for ReZygisk");
@@ -880,7 +871,7 @@ static int api_connect_companion(void *id) {
     return -1;
   }
 
-  return rezygiskd_connect_companion(DECODE_ID(id));
+  return rezygiskd_connect_companion(zygisk_modules[DECODE_ID(id)].kernel_index);
 }
 
 static void api_set_option(void *id, enum rezygisk_options opt) {
@@ -916,7 +907,7 @@ static int api_get_module_dir(void *id) {
     return -1;
   }
 
-  return rezygiskd_get_module_dir(DECODE_ID(id));
+  return rezygiskd_get_module_dir(zygisk_modules[DECODE_ID(id)].kernel_index);
 }
 
 static uint32_t api_get_flags(void) {
@@ -1080,12 +1071,17 @@ static void rz_fork_post(struct zygisk_context *ctx __attribute__((unused))) {
 static bool load_modules_only(void) {
   struct zygisk_modules ms;
   if (!rezygiskd_read_modules(&ms)) {
-    LOGE("Failed to read modules from ReZygiskd");
+    LOGE("Failed to read modules from kernel driver");
 
     return false;
   }
 
-  zygisk_modules = (struct rezygisk_module *)malloc(ms.modules_count * sizeof(struct rezygisk_module));
+  if (ms.modules_count == 0) {
+    free_modules(&ms);
+    return true;
+  }
+
+  zygisk_modules = (struct rezygisk_module *)calloc(ms.modules_count, sizeof(struct rezygisk_module));
   if (!zygisk_modules) {
     LOGE("Failed to allocate memory for modules");
 
@@ -1095,42 +1091,49 @@ static bool load_modules_only(void) {
   }
 
   for (size_t i = 0; i < ms.modules_count; i++) {
-    const char *lib_path = ms.modules[i];
+    uint32_t kidx = ms.modules[i].kernel_index;
+    const char *mod_name = ms.modules[i].name;
 
-    if (!csoloader_load(&zygisk_modules[zygisk_module_length].lib, lib_path)) {
-      LOGE("Failed to load module [%s]", lib_path);
-
-      /* INFO: In case a module failed to load, update the list of available modules
-           in ReZygiskd to avoid a mismatch between the loaded modules in ReZygisk
-           Zygote library and the available modules in ReZygiskd. */
-      /* TODO: Update the list of modules for ReZygisk monitor, so that it can update
-                 for WebUI. That is simply cosmetic, though. */
-      rezygiskd_remove_module(i);
-
+    int mod_fd = rezygiskd_get_module_fd(kidx);
+    if (mod_fd < 0) {
+      LOGE("Failed to acquire module fd for [%s]", mod_name);
+      rezygiskd_remove_module(kidx);
       continue;
     }
 
     struct stat st;
-    if (stat(lib_path, &st) != 0) {
-      PLOGE("Failed to stat module [%s]", lib_path);
+    if (fstat(mod_fd, &st) != 0) {
+      PLOGE("Failed to fstat module [%s]", mod_name);
+      close(mod_fd);
+      rezygiskd_remove_module(kidx);
+      continue;
+    }
 
-      csoloader_unload(&zygisk_modules[zygisk_module_length].lib);
+    char fd_path[64];
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", mod_fd);
 
-      rezygiskd_remove_module(i);
+    if (!csoloader_load(&zygisk_modules[zygisk_module_length].lib, fd_path)) {
+      LOGE("Failed to load module [%s]", mod_name);
+
+      close(mod_fd);
+      rezygiskd_remove_module(kidx);
 
       continue;
     }
 
+    close(mod_fd);
+
+    zygisk_modules[zygisk_module_length].kernel_index = kidx;
     zygisk_modules[zygisk_module_length].dev = st.st_dev;
     zygisk_modules[zygisk_module_length].ino = st.st_ino;
 
     void *entry = csoloader_get_symbol(&zygisk_modules[zygisk_module_length].lib, "zygisk_module_entry");
     if (!entry) {
-      LOGE("Failed to find entry point in module [%s]", lib_path);
+      LOGE("Failed to find entry point in module [%s]", mod_name);
 
       csoloader_unload(&zygisk_modules[zygisk_module_length].lib);
 
-      rezygiskd_remove_module(i);
+      rezygiskd_remove_module(kidx);
 
       continue;
     }
@@ -1139,7 +1142,7 @@ static bool load_modules_only(void) {
     zygisk_modules[zygisk_module_length].api.impl = ENCODE_ID((void *)zygisk_module_length);
     zygisk_modules[zygisk_module_length].zygisk_module_entry = (void (*)(void *, void *))entry;
 
-    LOGD("Loaded module [%s]. Entry: %p", lib_path, entry);
+    LOGD("Loaded module [%s]. Entry: %p", mod_name, entry);
 
     zygisk_modules[zygisk_module_length].unload = false;
     zygisk_module_length++;
@@ -1234,21 +1237,6 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
   }
 
   ctx->info_flags = rezygiskd_get_process_flags(uid);
-  /* INFO: To ensure we are really using a clean mount namespace, we use
-              the first process it as reference for clean mount namespace,
-              before it even does something, so that it will be clean yet
-              with expected mounts.
-
-           To avoid duplication, we will bypass this update_mnt_ns if we
-             are going to execute it later, as the app will be in the
-             denylist.
-  */
-  if ((ctx->info_flags & PROCESS_IS_FIRST_STARTED) == PROCESS_IS_FIRST_STARTED &&
-      (ctx->info_flags & PROCESS_ON_DENYLIST) == 0 &&
-      (ctx->info_flags & PROCESS_IS_MANAGER) == 0
-  ) {
-    update_mnt_ns(Clean, true);
-  }
 
   if ((ctx->info_flags & PROCESS_IS_MANAGER) == PROCESS_IS_MANAGER) {
     LOGD("Manager process detected. Notifying that Zygisk has been enabled.");
@@ -1276,30 +1264,29 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
              assistance of a Zygisk companion, it will already have the mount
              namespace switched by then, so there won't be issues.
 
-           Knowing this, we update the mns before execution, so that they can still
-             make changes to mounts in DenyListed processes without being reverted.
+           Knowing this, we unmount in kernel-space before execution, so that modules
+             can still make changes to mounts in DenyListed processes without being reverted.
   */
   bool in_denylist = (ctx->info_flags & PROCESS_ON_DENYLIST) == PROCESS_ON_DENYLIST;
   if (in_denylist) {
     FLAG_SET(ctx, DO_REVERT_UNMOUNT);
-    update_mnt_ns(Clean, false);
+    do_kernel_umount_ns();
   }
 
-  /* INFO: Executed after setns to ensure a module can update the mounts of an
-              application without worrying about it being overwritten by setns.
+  /* INFO: Executed after unmount to ensure a module can update the mounts of an
+              application without worrying about it being overwritten.
   */
   rz_run_modules_pre(ctx);
 
   /* INFO: The modules may request that although the process is NOT in
-              the DenyList, it has its mount namespace switched to the clean
-              one.
+              the DenyList, it has its mount namespace cleaned.
 
               So to ensure this behavior happens, we must also check after the
               modules are loaded and executed, so that the modules can have
               the chance to request it.
   */
   if (!in_denylist && FLAG_GET(ctx, DO_REVERT_UNMOUNT))
-    update_mnt_ns(Clean, false);
+    do_kernel_umount_ns();
 }
 
 static void rz_app_specialize_post(struct zygisk_context *ctx) {
@@ -1435,6 +1422,7 @@ static void rz_cleanup(struct zygisk_context *ctx) {
   }
 
   enable_unloader = true;
+  rezygiskd_end_specialize();
   pthread_mutex_destroy(&ctx->hook_info_lock);
 }
 

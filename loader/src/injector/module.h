@@ -154,6 +154,7 @@ struct rezygisk_module {
 
   struct csoloader lib;
 
+  size_t kernel_index;
   dev_t dev;
   ino_t ino;
   void (*zygisk_module_entry)(void *, void *);

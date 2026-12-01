@@ -59,15 +59,10 @@ def sign_machikado(module_dir: str, sig_name: str, abi: str, is_64bit: bool, pri
   rpath = root / "lib" / abi / "libzygisk.so"
   entries.append((str(vpath), "libzygisk.so", str(rpath)))
 
-  # INFO: bin/zygisk-ptrace{32|64} -> lib/{abi}/libzygisk_ptrace.so
-  vpath = root / "bin" / f"zygisk-ptrace{arch_suffix}"
-  rpath = root / "lib" / abi / "libzygisk_ptrace.so"
-  entries.append((str(vpath), f"zygisk-ptrace{arch_suffix}", str(rpath)))
-
-  # INFO: bin/zygiskd{32|64} -> bin/{abi}/zygiskd
-  vpath = root / "bin" / f"zygiskd{arch_suffix}"
-  rpath = root / "bin" / abi / "zygiskd"
-  entries.append((str(vpath), f"zygiskd{arch_suffix}", str(rpath)))
+  # INFO: bin/nozygisk-helper{32|64} -> bin/{abi}/nozygisk-helper
+  vpath = root / "bin" / f"nozygisk-helper{arch_suffix}"
+  rpath = root / "bin" / abi / "nozygisk-helper"
+  entries.append((str(vpath), f"nozygisk-helper{arch_suffix}", str(rpath)))
 
   # INFO: Sort by virtual path
   entries.sort(key=lambda e: e[0].replace("\\", "/"))

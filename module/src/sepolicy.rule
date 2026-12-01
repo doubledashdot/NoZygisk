@@ -1,22 +1,27 @@
-type zygisk_file file_type
-typeattribute zygisk_file mlstrustedobject
-allow zygote zygisk_file sock_file {read write}
+# NoZygisk Kernel-First minimal SELinux rules
 
-allow zygote unlabeled file {read open}
-allow zygote zygote capability sys_chroot
+# Allow Zygote to traverse /data/adb/modules and open/map/execute payload and module libraries via /proc/self/fd
+allow zygote adb_data_file dir { search read open getattr }
+allow zygote adb_data_file file { read open getattr map execute }
+allow zygote proc file { read open }
+allow zygote proc lnk_file { read getattr }
+allow zygote zygote process { execmem }
+allow system_server system_server process { execmem }
+allow zygote system_lib_file file { execmod }
 
-# INFO: To allow to setns on the Zygote's child mns
-allow zygote ksu dir search
-allow zygote ksu {lnk_file file} read
+# Allow kernel call_usermodehelper and RWX stub mmap under kernel credentials
+allow kernel adb_data_file dir { read open search getattr }
+allow kernel adb_data_file file { read open execute execute_no_trans getattr map }
+allow kernel adb_data_file lnk_file { read getattr }
+allow kernel system_file file { read open getattr map execute execute_no_trans }
+allow kernel system_lib_file file { read open getattr map execute }
+allow kernel proc file { read open getattr }
+allow kernel proc lnk_file { read getattr }
+allow kernel kernel process { execmem }
+allow kernel kernel capability { sys_admin }
 
-allow zygote adb_data_file dir search
-allow zygote adb_data_file file *
-allow zygote proc file {read open}
-allow zygote nsfs file {read open}
-allow zygote zygote process execmem
-allow system_server system_server process execmem
-allow zygote tmpfs file *
-allow zygote appdomain_tmpfs file *
-
-# INFO: Needed for Tango Zygote
-allow zygote system_lib_file file execmod
+# Allow companion socketpair / FD handoff between kernel helper and Zygote/module processes
+allow kernel domain fd { use }
+allow domain kernel fd { use }
+allow kernel domain unix_stream_socket { read write getattr getopt setopt shutdown }
+allow domain kernel unix_stream_socket { read write getattr getopt setopt shutdown }

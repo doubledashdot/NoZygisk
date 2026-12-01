@@ -9,6 +9,7 @@ let rzState = {
 }
 
 async function _getReZygiskState() {
+  await exec('([ -x /data/adb/modules/rezygisk/bin/nozygisk-helper64 ] && /data/adb/modules/rezygisk/bin/nozygisk-helper64 || /data/adb/modules/rezygisk/bin/nozygisk-helper32) sync')
   let stateCmd = await exec('/system/bin/cat /data/adb/rezygisk/state.json')
   if (stateCmd.errno !== 0) {
     toast('Error getting state of ReZygisk!')

@@ -1,6 +1,8 @@
 #ifndef COMPANION_H
 #define COMPANION_H
 
-void companion_entry(int fd);
+#include <stdint.h>
+
+void companion_entry(uint64_t req_id);
 
 #endif /* COMPANION_H */

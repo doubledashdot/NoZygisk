@@ -53,21 +53,23 @@ export async function load() {
   const monitor_status = document.getElementById('monitor_status')
   const strings = await getStrings(whichCurrentPage())
 
+const HELPER_CMD = '([ -x /data/adb/modules/rezygisk/bin/nozygisk-helper64 ] && /data/adb/modules/rezygisk/bin/nozygisk-helper64 || /data/adb/modules/rezygisk/bin/nozygisk-helper32)';
+
   monitor_start.addEventListener('click', () => {
     if (![ strings.monitor.status.tracing, strings.monitor.status.stopping, strings.monitor.status.stopped ].includes(monitor_status.innerHTML)) return;
     monitor_status.innerHTML = strings.monitor.status.tracing
-    exec('/data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl start')
+    exec(`${HELPER_CMD} ctl start`)
   })
 
   monitor_stop.addEventListener('click', () => {
     monitor_status.innerHTML = strings.monitor.status.exiting
-    exec('/data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl exit')
+    exec(`${HELPER_CMD} ctl exit`)
   })
 
   monitor_pause.addEventListener('click', () => {
     if (![ strings.monitor.status.tracing, strings.monitor.status.stopping, strings.monitor.status.stopped ].includes(monitor_status.innerHTML)) return;
     monitor_status.innerHTML = strings.monitor.status.stopped
-    exec('/data/adb/modules/rezygisk/bin/zygisk-ptrace64 ctl stop')
+    exec(`${HELPER_CMD} ctl stop`)
   })
 
   return;

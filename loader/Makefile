@@ -26,25 +26,19 @@ COMMON_LDFLAGS = -static-libstdc++ -Wl,--build-id=sha1 -Wl,--no-rosegment       
 				 -Wl,--no-undefined-version -Wl,--fatal-warnings -Wl,--no-undefined \
 				 -Qunused-arguments -Wl,--gc-sections
 
-COMMON_SRCS = src/common/daemon.c src/common/elf_util.c   \
-			  src/common/misc.c src/common/socket_utils.c
+COMMON_SRCS = src/common/daemon.c src/common/misc.c
 INJECTOR_SRCS = src/injector/alloc.c src/injector/cpp_strings.c src/injector/entry.c \
-				src/injector/hook.c src/injector/ptrace_clear.c
-PTRACER_SRCS = src/ptracer/main.c src/ptracer/monitor.c src/ptracer/ptracer.c \
-			   src/ptracer/remote_csoloader.c src/ptracer/utils.c
+				src/injector/hook.c
 
 COMMON_OBJS = $(patsubst src/common/%.c,$(OBJ_DIR)/common/%.o,$(COMMON_SRCS))
 INJECTOR_OBJS = $(patsubst src/injector/%.c,$(OBJ_DIR)/injector/%.o,$(INJECTOR_SRCS))
-PTRACER_OBJS = $(patsubst src/ptracer/%.c,$(OBJ_DIR)/ptracer/%.o,$(PTRACER_SRCS))
 
 PLTI_LIB = $(BUILD_DIR)/obj/$(BUILD_TYPE)/plti/$(ARCH)/libplti.a
 CSOLOADER_LIB = $(BUILD_DIR)/obj/$(BUILD_TYPE)/csoloader/$(ARCH)/libcsoloader.a
 
 LIBCOMMON = $(OBJ_DIR)/libcommon.a
 LIBZYGISK = $(OBJ_DIR)/libzygisk.so
-LIBPTRACE = $(OBJ_DIR)/libzygisk_ptrace.so
 LIBZYGISK_STRIPPED = $(OBJ_DIR)/stripped/libzygisk.so
-LIBPTRACE_STRIPPED = $(OBJ_DIR)/stripped/libzygisk_ptrace.so
 
 PLTI_DIR = src/external/plti
 CSOLOADER_DIR = src/external/csoloader
@@ -62,7 +56,7 @@ all:
 	@mkdir -p $(OBJ_ROOT)
 	@touch $(OBJ_ROOT)/.done
 
-arch: $(LIBZYGISK_STRIPPED) $(LIBPTRACE_STRIPPED)
+arch: $(LIBZYGISK_STRIPPED)
 
 clean:
 	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/loader
@@ -91,11 +85,6 @@ $(OBJ_DIR)/injector/%.o: src/injector/%.c
 	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
 		$(INJECTOR_INCLUDES) -Dzygisk_EXPORTS -fPIC -c $< -o $@
 
-$(OBJ_DIR)/ptracer/%.o: src/ptracer/%.c
-	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
-		$(COMMON_INCLUDES) -fPIE -c $< -o $@
-
 $(LIBCOMMON): $(COMMON_OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
@@ -105,19 +94,9 @@ $(LIBZYGISK): $(INJECTOR_OBJS) $(LIBCOMMON) $(PLTI_LIB) $(CSOLOADER_LIB)
 	$(CC_ARCH) -fPIC -shared -Wl,-soname,libzygisk.so                            \
 		$(COMMON_LDFLAGS) $(TYPE_LDFLAGS) -Wl,--wrap=free -Wl,--wrap=realloc     \
 		-nostartfiles $(INJECTOR_OBJS) $(LIBCOMMON) $(PLTI_LIB) $(CSOLOADER_LIB) \
-		-llog -lm -o $@
-
-$(LIBPTRACE): $(PTRACER_OBJS) $(LIBCOMMON)
-	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(COMMON_LDFLAGS) $(TYPE_LDFLAGS) \
-		$(PTRACER_OBJS) $(LIBCOMMON) -llog -lm -o $@
+		-Wl,--as-needed -llog -lm -ldl -o $@
 
 $(LIBZYGISK_STRIPPED): $(LIBZYGISK)
-	@mkdir -p $(dir $@)
-	cp $< $@
-	$(STRIP) --strip-all $@
-
-$(LIBPTRACE_STRIPPED): $(LIBPTRACE)
 	@mkdir -p $(dir $@)
 	cp $< $@
 	$(STRIP) --strip-all $@

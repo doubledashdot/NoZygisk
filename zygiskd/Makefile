@@ -16,22 +16,17 @@ else
 	TYPE_LDFLAGS =
 endif
 
-ZYGISKD_CFLAGS = -D_GNU_SOURCE -std=c99 -Wpedantic -Wall -Wextra -Werror  \
-			 	 -Wformat -Wuninitialized -Wshadow -Wno-zero-length-array \
-			 	 -Wno-fixed-enum-extension -Wno-unknown-warning-option    \
-				 -Wno-c23-extensions -Wconversion                         \
-				 -DMIN_APATCH_VERSION=$(MIN_APATCH_VERSION)               \
-				 -DMIN_KSU_VERSION=$(MIN_KSU_VERSION)                     \
-				 -DMIN_MAGISK_VERSION=$(MIN_MAGISK_VERSION)               \
-				 '-DZKSU_VERSION="$(ZKSU_VERSION)"'
+HELPER_CFLAGS = -D_GNU_SOURCE -std=c99 -Wpedantic -Wall -Wextra -Werror  \
+				-Wformat -Wuninitialized -Wshadow -Wno-zero-length-array \
+				-Wno-fixed-enum-extension -Wno-unknown-warning-option    \
+				-Wno-c23-extensions -Wconversion                         \
+				'-DZKSU_VERSION="$(ZKSU_VERSION)"'
 
-SRCS = src/root_impl/common.c        \
-	   src/root_impl/kernelsu.c       \
-	   src/companion.c src/main.c src/utils.c src/zygiskd.c
+SRCS = src/companion.c src/ksu_sync.c src/main.c
 
 OBJS = $(patsubst src/%.c,$(OBJ_DIR)/%.o,$(SRCS))
-BIN = $(OBJ_DIR)/zygiskd
-INCLUDES = -Isrc -Isrc/root_impl
+BIN = $(OBJ_DIR)/nozygisk-helper
+INCLUDES = -Isrc
 
 .PHONY: all arch clean
 
@@ -50,8 +45,8 @@ clean:
 
 $(OBJ_DIR)/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(ZYGISKD_CFLAGS) $(TYPE_CFLAGS) $(INCLUDES) -c $< -o $@
+	$(CC_ARCH) $(HELPER_CFLAGS) $(TYPE_CFLAGS) $(INCLUDES) -c $< -o $@
 
 $(BIN): $(OBJS)
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) $(TYPE_LDFLAGS) $(OBJS) -llog -o $@
+	$(CC_ARCH) $(TYPE_LDFLAGS) $(OBJS) -Wl,--as-needed -ldl -o $@
