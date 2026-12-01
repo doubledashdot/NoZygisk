@@ -18,11 +18,6 @@
 #define KSU_INSTALL_MAGIC1 (int)0xDEADBEEF
 #define KSU_INSTALL_MAGIC2 (int)0xCAFEBABE
 
-#define CMD_GET_VERSION 2
-#define CMD_UID_GRANTED_ROOT 12
-#define CMD_UID_SHOULD_UMOUNT 13
-#define CMD_HOOK_MODE 0xC0DEAD1A
-
 struct ksu_uid_granted_root_cmd {
   uint32_t uid;
   uint8_t granted;
@@ -50,16 +45,7 @@ struct ksu_set_feature_cmd {
 static int ksu_fd = -1;
 
 void ksu_get_existence(struct root_impl_state *state) {
-
   syscall(SYS_reboot, KSU_INSTALL_MAGIC1, KSU_INSTALL_MAGIC2, 0, (void *)&ksu_fd);
-
-  if (access("/data/adb/ksu/bin/ksud", F_OK) == -1) {
-    LOGW("KernelSU (ioctl) detected, but ksud not found.");
-
-    state->state = Inexistent;
-
-    return;
-  }
 
   struct ksu_set_feature_cmd cmd = {
     .feature_id = 1, /* INFO: kernel_umount */
@@ -77,7 +63,6 @@ void ksu_get_existence(struct root_impl_state *state) {
 }
 
 bool ksu_uid_granted_root(uid_t uid) {
-
   struct ksu_uid_granted_root_cmd cmd = {
     .uid = uid,
     .granted = 0
@@ -93,7 +78,6 @@ bool ksu_uid_granted_root(uid_t uid) {
 }
 
 bool ksu_uid_should_umount(uid_t uid) {
-
   struct ksu_uid_should_umount_cmd cmd = {
     .uid = uid,
     .should_umount = 0
@@ -109,6 +93,7 @@ bool ksu_uid_should_umount(uid_t uid) {
 }
 
 bool ksu_uid_is_manager(uid_t uid) {
+  /* INFO: If it uses ioctl, it already has support to get manager UID operation */
   struct ksu_get_manager_uid_cmd cmd;
   if (ioctl(ksu_fd, KSU_IOCTL_GET_MANAGER_UID, &cmd) == -1) {
     LOGE("Failed to ioctl KSU_IOCTL_GET_MANAGER_UID: %s\n", strerror(errno));
